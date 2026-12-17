@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "environment": "testnet",
+  "mainnetEnabled": false,
+  "gates": [
+    {
+      "id": "independent-security-review",
+      "title": "Independent review of the composed contracts, authorization and client policies",
+      "status": "pending",
+      "deployment_claimed": false,
+      "required_evidence": [
+        "Signed third-party audit report covering guard/, migration/, and client intent construction"
+      ],
+      "notes": "Internal source/profile integration verification is complete; independent external audit has not been performed."
+    },
+    {
+      "id": "external-compatible-profile",
+      "title": "Genuine external partner acceptance and an independently operated compatible profile",
+      "status": "pending",
+      "deployment_claimed": false,
+      "required_evidence": [
+        "evidence/upstream-reproducible.json",
+        "External operator receipts demonstrating RouteProfile execution, error 1012 rollback, and error 1008 replay rejection"
+      ],
+      "notes": "No current external partner is claimed."
+    },
+    {
+      "id": "archived-to-live-restoration",
+      "title": "Archived-to-live restoration after TTL expiry and cold/restored resource headroom",
+      "status": "blocked",
+      "deployment_claimed": false,
+      "required_evidence": [
+        "evidence/restoration-readiness.json",
+        "Post-expiry restoration receipt after target entries transition from live to archived"
+      ],
+      "notes": "Blocked until recorded live entries expire on public testnet."
+    },
+    {
+      "id": "full-network-reset-recovery",
+      "title": "Actual full-network-reset recovery beyond tested epoch rejection",
+      "status": "pending",
+      "deployment_claimed": false,
+      "required_evidence": [
+        "evidence/testnet-recovery-matrix.json",
+        "End-to-end recovery observation across an actual testnet reset boundary"
+      ],
+      "notes": "Four recorded response-loss, concurrency, and process-kill boundaries pass; full reset observation remains open."
+    },
+    {
+      "id": "mainnet-authorization",
+      "title": "Separate mainnet decision, deployment review and authorization",
+      "status": "blocked",
+      "deployment_claimed": false,
+      "required_evidence": [
+        "Explicit mainnet sign-off after all prerequisite gates are complete"
+      ],
+      "notes": "Mainnet is explicitly disabled."
+    }
+  ]
+}

@@ -34,3 +34,16 @@ The [review plan](REVIEW_PLAN.md) and
 [whole-project development scope](https://github.com/Mierkhat/frontend/blob/main/docs/REVIEW_PLAN.md)
 retain cold restoration, strategy-aware adapter, external useful-vault pilot,
 service operability and independent/mainnet review as separate gates.
+
+## Evidence mapping and unverified limits
+
+| Claimed Item | Checked-In Source / Evidence | Scope & Limit |
+| :--- | :--- | :--- |
+| Guard withdrawal invariants (minimum output `1012`, replay `1008`, rollback) | [guard/src/lib.rs](../guard/src/lib.rs), [fixtures/src/tests.rs](../fixtures/src/tests.rs), [testnet-fixture.json](../evidence/testnet-fixture.json) | Host compiled-WASM tests and recorded October testnet observation; not a third-party audit. |
+| Partial migration & deadline equality boundaries | [migration/src/lib.rs](../migration/src/lib.rs), [fixtures/src/tests/](../fixtures/src/tests/), [testnet-migration-routes.json](../evidence/testnet-migration-routes.json), [testnet-migration-rollback.json](../evidence/testnet-migration-rollback.json) | Verified in local compiled-WASM tests and recorded testnet routes; live acceptance was not re-run for `f9d86ef`. |
+| Upstream provenance & reproducible WASM hashes | [scripts/build-upstream.py](../scripts/build-upstream.py), [scripts/verify-artifacts.py](../scripts/verify-artifacts.py), [upstream-reproducible.json](../evidence/upstream-reproducible.json), [upstream-build.json](../evidence/upstream-build.json) | Reproducible under `/tmp/mierkhat-upstream-v1` with pinned Rust `1.91.0`; pair/factory hashes are path-sensitive. |
+
+**Live scenarios not reproduced in this repository:**
+- Archived-to-live TTL restoration after target entries expire on public testnet ([restoration-readiness.json](../evidence/restoration-readiness.json)).
+- Full-network-reset recovery beyond the four tested epoch-rejection, response-loss, concurrency, and process-kill boundaries ([testnet-recovery-matrix.json](../evidence/testnet-recovery-matrix.json)).
+- External third-party compatible profile operation, independent security audit, and mainnet deployment authorization.

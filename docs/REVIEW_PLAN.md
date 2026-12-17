@@ -40,3 +40,13 @@ combinations, independent security review and a separately authorized mainnet
 release remain gates. Self-issued testnet assets and a `reviewed` integration flag
 do not establish yield, partnership or an audit. The hosting account is paused;
 local validation is separate from production availability.
+
+## Cold-restoration measurement worksheet
+
+The archived-to-live restoration gate is **not yet reproduced** (target entries in [restoration-readiness.json](../evidence/restoration-readiness.json) were still live at observation time). Use this worksheet when measuring a true cold restoration on testnet:
+
+| Phase | Required State / Precondition | Resource & Ledger Fields to Record | Evidence Artifact Required |
+| :--- | :--- | :--- | :--- |
+| **1. Baseline (live)** | Target contract instance and persistent `Balance` entries are live (`current_ledger <= liveUntilLedger`, e.g. `5401040` in [testnet-fixture.json](../evidence/testnet-fixture.json)). | `ledger`, `liveUntilLedger`, footprint keys, `instructions`, `disk_read_bytes`, `write_bytes`, `resource_fee`. | Baseline exit/migration receipt JSON + [restoration-readiness.json](../evidence/restoration-readiness.json). |
+| **2. Expired (archived)** | Wait until `current_ledger > liveUntilLedger` so target entries transition to archived state on-chain (never simulated by overwriting a live record). | `observedAt`, `current_ledger`, expired entry keys (`contract_instance`, persistent `Balance`), TTL gap. | Read-only ledger entry lookup showing archived status before restoration. |
+| **3. Rehydrated (restored)** | Submit `RestoreFootprint` and execute the guarded exit/migration on the restored entries. | Restoration tx `hash`, new `liveUntilLedger`, restored `instructions`, `disk_read_bytes`, `write_bytes`, `resource_fee`, and headroom margin vs. protocol limits. | Public restoration tx receipt + post-restoration exit/migration receipt JSON (no private keys). |
