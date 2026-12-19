@@ -1282,6 +1282,47 @@ fn signed_deadline_boundaries_final_valid_and_first_excluded() {
     expect_rejected(&f, &i, Error::DeadlineTooFar, "time one past max_seconds");
 }
 
+/// Issue #24. Upper signed-time deadline boundary: equality with the configured
+/// maximum timestamp is admitted, one second beyond it is rejected. Controlled
+/// Soroban host coverage only.
+#[test]
+fn upper_signed_time_deadline_boundary() {
+    let f = fixture(FixtureCase::TwoAssetsWithSeparateSettlement);
+    f.env.ledger().with_mut(|l| {
+        l.timestamp = 1_000;
+        l.sequence_number = 100;
+    });
+    let maximum_time = f.env.ledger().timestamp() + f.profile.max_seconds;
+
+    // Equality with the configured maximum timestamp is admitted.
+    let mut i = f.intent.clone();
+    i.valid_before_time = maximum_time;
+    i.valid_before_ledger = f.env.ledger().sequence() + f.profile.max_ledgers;
+    authorize(&f, &i);
+    let receipt = GuardClient::new(&f.env, &f.guard).execute_exit(&i);
+    assert_eq!(receipt.timestamp, 1_000);
+    assert_eq!(receipt.ledger, 100);
+
+    // One second beyond the configured maximum timestamp is rejected.
+    let f = fixture(FixtureCase::TwoAssetsWithSeparateSettlement);
+    f.env.ledger().with_mut(|l| {
+        l.timestamp = 1_000;
+        l.sequence_number = 100;
+    });
+    let mut i = f.intent.clone();
+    i.valid_before_time = f.env.ledger().timestamp() + f.profile.max_seconds + 1;
+    i.valid_before_ledger = f.env.ledger().sequence() + f.profile.max_ledgers;
+    authorize(&f, &i);
+    let before = f.env.to_snapshot();
+    assert_eq!(
+        GuardClient::new(&f.env, &f.guard).try_execute_exit(&i),
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            Error::DeadlineTooFar as u32
+        )))
+    );
+    assert_ledger_restored!(before, f.env.to_snapshot(), "upper_signed_time_deadline_boundary");
+}
+
 #[test]
 fn sequential_partial_exits_with_fresh_intent_ids_update_remaining_shares() {
     let f = fixture(FixtureCase::TwoAssetsWithSeparateSettlement);
