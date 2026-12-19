@@ -496,6 +496,23 @@ fn composed_real_wasm_preserves_balances_and_authorization() {
         assert_eq!(receipt.swapped_out.len(), f.assets.len());
         assert_eq!(receipt.ledger, f.env.ledger().sequence());
         assert_eq!(receipt.timestamp, f.env.ledger().timestamp());
+        // Issue #26: the successful event is published by the trusted guard
+        // address, carries the `exit_v1` topic and the exact returned receipt.
+        assert_eq!(
+            soroban_sdk::testutils::Events::all(&f.env.events()).filter_by_contract(&f.guard),
+            vec![
+                &f.env,
+                (
+                    f.guard.clone(),
+                    vec![
+                        &f.env,
+                        soroban_sdk::Symbol::new(&f.env, "exit_v1").into_val(&f.env),
+                    ],
+                    receipt.clone().into_val(&f.env),
+                ),
+            ],
+            "composed exit must publish exactly one guard event with the exit_v1 topic"
+        );
         let shares_after = vault_share_balances(&f);
         assert_eq!(
             shares_after,
@@ -563,6 +580,23 @@ fn exit_credits_exact_receipt_to_previously_empty_settlement_balance() {
     assert_eq!(receipt.swapped_out.len(), f.assets.len());
     assert_eq!(receipt.ledger, f.env.ledger().sequence());
     assert_eq!(receipt.timestamp, f.env.ledger().timestamp());
+    // Issue #26: the successful event is published by the trusted guard
+    // address, carries the `exit_v1` topic and the exact returned receipt.
+    assert_eq!(
+        soroban_sdk::testutils::Events::all(&f.env.events()).filter_by_contract(&f.guard),
+        vec![
+            &f.env,
+            (
+                f.guard.clone(),
+                vec![
+                    &f.env,
+                    soroban_sdk::Symbol::new(&f.env, "exit_v1").into_val(&f.env),
+                ],
+                receipt.clone().into_val(&f.env),
+            ),
+        ],
+        "empty-settlement exit must publish exactly one guard event with the exit_v1 topic"
+    );
     assert_eq!(
         owner_settlement.assert_delta(&f.env, receipt.received),
         receipt.received
@@ -810,7 +844,7 @@ fn final_minimum_rolls_back_every_ledger_entry_after_both_swaps() {
     assert_eq!(after_success_total.committed_exit_receipt, 1);
     assert_eq!(after_success_total.failed_call_exit_receipt, 0);
     assert_eq!(
-        f.env.events().all().filter_by_contract(&f.guard),
+        soroban_sdk::testutils::Events::all(&f.env.events()).filter_by_contract(&f.guard),
         vec![
             &f.env,
             (
@@ -1778,7 +1812,7 @@ fn withdrawal_determinism_across_independent_fixture_copies() {
         let after = f.env.to_snapshot();
 
         assert_eq!(
-            f.env.events().all().filter_by_contract(&f.guard),
+            soroban_sdk::testutils::Events::all(&f.env.events()).filter_by_contract(&f.guard),
             vec![
                 &f.env,
                 (
