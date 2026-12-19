@@ -1323,6 +1323,32 @@ fn upper_signed_time_deadline_boundary() {
     assert_ledger_restored!(before, f.env.to_snapshot(), "upper_signed_time_deadline_boundary");
 }
 
+/// Issue #20. After a successful exit with maximum allowed bounds, the replay
+/// marker stays live throughout the signed window. Its temporary lifetime is
+/// checked directly and is not equated to the contract instance lifetime.
+/// Host coverage only.
+#[test]
+fn replay_marker_lifetime_with_maximum_allowed_bounds() {
+    let f = fixture(FixtureCase::TwoAssetsWithSeparateSettlement);
+    let mut i = f.intent.clone();
+    i.valid_before_ledger = f.env.ledger().sequence() + f.profile.max_ledgers;
+    i.valid_before_time = f.env.ledger().timestamp() + f.profile.max_seconds;
+    authorize(&f, &i);
+    let receipt = GuardClient::new(&f.env, &f.guard).execute_exit(&i);
+    assert_eq!(receipt.ledger, 100);
+    assert_eq!(receipt.timestamp, 1_000);
+
+    let signed_window = i.valid_before_ledger - f.env.ledger().sequence();
+    f.env.as_contract(&f.guard, || {
+        let key = Key::Used(f.owner.clone(), i.intent_id.clone());
+        assert!(f.env.storage().temporary().has(&key));
+        assert!(
+            f.env.storage().temporary().get_ttl(&key) >= signed_window,
+            "replay marker must remain live throughout the signed window"
+        );
+    });
+}
+
 #[test]
 fn sequential_partial_exits_with_fresh_intent_ids_update_remaining_shares() {
     let f = fixture(FixtureCase::TwoAssetsWithSeparateSettlement);
