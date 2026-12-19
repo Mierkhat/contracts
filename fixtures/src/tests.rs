@@ -380,6 +380,85 @@ fn assert_pre_execution_dependency_rejected(f: &Fixture, i: &ExitIntent, case: &
         "pre-execution dependency check: {case}"
     );
 }
+/// Host-only snapshot of vault share balances for the named exit participants.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct VaultShareBalances {
+    owner: i128,
+    guard: i128,
+    vault: i128,
+}
+
+fn vault_share_balances(f: &Fixture) -> VaultShareBalances {
+    let shares = token::Client::new(&f.env, &f.vault);
+    VaultShareBalances {
+        owner: shares.balance(&f.owner),
+        guard: shares.balance(&f.guard),
+        vault: shares.balance(&f.vault),
+    }
+}
+
+/// Host-only per-address, per-asset balance baseline for exact delta assertions.
+/// Compares each address/asset pair individually rather than a formatted total.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct AssetBalanceCheck {
+    holder_label: std::string::String,
+    holder: Address,
+    asset_label: std::string::String,
+    asset: Address,
+    before: i128,
+}
+
+impl AssetBalanceCheck {
+    fn capture(
+        env: &Env,
+        holder_label: &str,
+        holder: &Address,
+        asset_label: &str,
+        asset: &Address,
+    ) -> Self {
+        Self {
+            holder_label: holder_label.to_string(),
+            holder: holder.clone(),
+            asset_label: asset_label.to_string(),
+            asset: asset.clone(),
+            before: token::Client::new(env, asset).balance(holder),
+        }
+    }
+
+    fn assert_delta(&self, env: &Env, expected_delta: i128) -> i128 {
+        let after = token::Client::new(env, &self.asset).balance(&self.holder);
+        let actual_delta = after.checked_sub(self.before).unwrap_or_else(|| {
+            panic!(
+                "balance delta overflow for {}/{}: {after} - {}",
+                self.holder_label, self.asset_label, self.before
+            )
+        });
+        assert_eq!(
+            actual_delta, expected_delta,
+            "balance delta mismatch for {}/{}: before={}, after={after}, \
+             expected_delta={expected_delta}, actual_delta={actual_delta}",
+            self.holder_label, self.asset_label, self.before
+        );
+        let expected_after = self.before.checked_add(expected_delta).unwrap_or_else(|| {
+            panic!(
+                "expected balance overflow for {}/{}: {} + {expected_delta}",
+                self.holder_label, self.asset_label, self.before
+            )
+        });
+        assert_eq!(
+            after, expected_after,
+            "ending balance mismatch for {}/{}: before={}, after={after}, \
+             expected_after={expected_after}",
+            self.holder_label, self.asset_label, self.before
+        );
+        after
+    }
+}
+
+/// Issues #28 and #31. Verifies exact consumed shares via `VaultShareBalances`
+/// and exact per-address, per-asset deltas from a prior (nonempty) balance via
+/// `AssetBalanceCheck`. Host coverage only: runs the compiled guard and upstream
+/// WASM in a controlled Soroban host, not a newly observed testnet result.
 #[test]
 fn composed_real_wasm_preserves_balances_and_authorization() {
     for case in [
@@ -389,13 +468,27 @@ fn composed_real_wasm_preserves_balances_and_authorization() {
     ] {
         let f = fixture(case);
         authorize(&f, &f.intent);
-        let s0 = token::Client::new(&f.env, &f.vault).balance(&f.owner);
-        let out0 = token::Client::new(&f.env, &f.settlement).balance(&f.owner);
-        let existing = f
-            .assets
-            .iter()
-            .map(|a| token::Client::new(&f.env, &a).balance(&f.owner))
-            .collect::<std::vec::Vec<_>>();
+        let shares_before = vault_share_balances(&f);
+        assert_eq!(shares_before.guard, 0);
+        let owner_settlement =
+            AssetBalanceCheck::capture(&f.env, "owner", &f.owner, "settlement", &f.settlement);
+        let guard_settlement =
+            AssetBalanceCheck::capture(&f.env, "guard", &f.guard, "settlement", &f.settlement);
+        assert!(owner_settlement.before > 0);
+        assert_eq!(guard_settlement.before, 0);
+        let mut owner_assets = std::vec::Vec::new();
+        let mut guard_assets = std::vec::Vec::new();
+        for (n, a) in f.assets.iter().enumerate() {
+            let asset_label = std::format!("asset[{n}]");
+            let owner_asset =
+                AssetBalanceCheck::capture(&f.env, "owner", &f.owner, &asset_label, &a);
+            let guard_asset =
+                AssetBalanceCheck::capture(&f.env, "guard", &f.guard, &asset_label, &a);
+            assert!(owner_asset.before > 0);
+            assert_eq!(guard_asset.before, 0);
+            owner_assets.push(owner_asset);
+            guard_assets.push(guard_asset);
+        }
         let receipt = GuardClient::new(&f.env, &f.guard).execute_exit(&f.intent);
         assert_eq!(receipt.shares_spent, f.intent.shares);
         assert!(receipt.received > 0);
@@ -403,22 +496,28 @@ fn composed_real_wasm_preserves_balances_and_authorization() {
         assert_eq!(receipt.swapped_out.len(), f.assets.len());
         assert_eq!(receipt.ledger, f.env.ledger().sequence());
         assert_eq!(receipt.timestamp, f.env.ledger().timestamp());
+        let shares_after = vault_share_balances(&f);
         assert_eq!(
-            token::Client::new(&f.env, &f.vault).balance(&f.owner),
-            s0 - f.intent.shares
-        );
-        assert_eq!(
-            token::Client::new(&f.env, &f.settlement).balance(&f.owner),
-            out0 + receipt.received
-        );
-        for (n, a) in f.assets.iter().enumerate() {
-            assert_eq!(token::Client::new(&f.env, &a).balance(&f.guard), 0);
-            if a != f.settlement {
-                assert_eq!(
-                    token::Client::new(&f.env, &a).balance(&f.owner),
-                    existing[n]
-                );
+            shares_after,
+            VaultShareBalances {
+                owner: shares_before.owner - receipt.shares_spent,
+                guard: shares_before.guard,
+                vault: shares_before.vault,
             }
+        );
+        assert_eq!(shares_after.guard, 0);
+        owner_settlement.assert_delta(&f.env, receipt.received);
+        assert_eq!(guard_settlement.assert_delta(&f.env, 0), 0);
+        for check in &guard_assets {
+            assert_eq!(check.assert_delta(&f.env, 0), 0);
+        }
+        for check in &owner_assets {
+            let expected_delta = if check.asset == f.settlement {
+                receipt.received
+            } else {
+                0
+            };
+            check.assert_delta(&f.env, expected_delta);
         }
         f.env.as_contract(&f.guard, || {
             let key = Key::Used(f.owner.clone(), f.intent.intent_id.clone());
@@ -428,20 +527,67 @@ fn composed_real_wasm_preserves_balances_and_authorization() {
     }
 }
 
+/// Issue #31. Verifies exact per-address, per-asset deltas from a zero
+/// settlement baseline via `AssetBalanceCheck`. Host coverage only: runs the
+/// compiled guard and upstream WASM in a controlled Soroban host, not a newly
+/// observed testnet result.
 #[test]
 fn exit_credits_exact_receipt_to_previously_empty_settlement_balance() {
     let f = fixture(FixtureCase::TwoAssetsWithEmptySettlementBalance);
     authorize(&f, &f.intent);
-    let settlement = token::Client::new(&f.env, &f.settlement);
-    let owner_settlement_before = settlement.balance(&f.owner);
-    assert_eq!(owner_settlement_before, 0);
+    let shares_before = vault_share_balances(&f);
+    assert_eq!(shares_before.guard, 0);
+    let owner_settlement =
+        AssetBalanceCheck::capture(&f.env, "owner", &f.owner, "settlement", &f.settlement);
+    let guard_settlement =
+        AssetBalanceCheck::capture(&f.env, "guard", &f.guard, "settlement", &f.settlement);
+    assert_eq!(owner_settlement.before, 0);
+    assert_eq!(guard_settlement.before, 0);
+    let mut owner_assets = std::vec::Vec::new();
+    let mut guard_assets = std::vec::Vec::new();
+    for (n, a) in f.assets.iter().enumerate() {
+        let asset_label = std::format!("asset[{n}]");
+        let owner_asset = AssetBalanceCheck::capture(&f.env, "owner", &f.owner, &asset_label, &a);
+        let guard_asset = AssetBalanceCheck::capture(&f.env, "guard", &f.guard, &asset_label, &a);
+        assert!(owner_asset.before > 0);
+        assert_eq!(guard_asset.before, 0);
+        owner_assets.push(owner_asset);
+        guard_assets.push(guard_asset);
+    }
 
     let receipt = GuardClient::new(&f.env, &f.guard).execute_exit(&f.intent);
-    let owner_settlement_after = settlement.balance(&f.owner);
 
+    assert_eq!(receipt.shares_spent, f.intent.shares);
     assert!(receipt.received > 0);
-    assert_eq!(owner_settlement_after - owner_settlement_before, receipt.received);
-    assert_eq!(owner_settlement_after, receipt.received);
+    assert_eq!(receipt.withdrawn.len(), f.assets.len());
+    assert_eq!(receipt.swapped_out.len(), f.assets.len());
+    assert_eq!(receipt.ledger, f.env.ledger().sequence());
+    assert_eq!(receipt.timestamp, f.env.ledger().timestamp());
+    assert_eq!(
+        owner_settlement.assert_delta(&f.env, receipt.received),
+        receipt.received
+    );
+    assert_eq!(guard_settlement.assert_delta(&f.env, 0), 0);
+    for check in &guard_assets {
+        assert_eq!(check.assert_delta(&f.env, 0), 0);
+    }
+    for check in &owner_assets {
+        let expected_delta = if check.asset == f.settlement {
+            receipt.received
+        } else {
+            0
+        };
+        check.assert_delta(&f.env, expected_delta);
+    }
+    let shares_after = vault_share_balances(&f);
+    assert_eq!(
+        shares_after,
+        VaultShareBalances {
+            owner: shares_before.owner - receipt.shares_spent,
+            guard: shares_before.guard,
+            vault: shares_before.vault,
+        }
+    );
 }
 
 #[test]
@@ -488,27 +634,204 @@ fn extend_life_refreshes_only_instance_storage() {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct EventCounts {
+    committed_contract: usize,
+    failed_call_contract: usize,
+    diagnostic: usize,
+    committed_exit_receipt: usize,
+    failed_call_exit_receipt: usize,
+}
+
+fn event_counts_since(
+    snapshot: &soroban_sdk::testutils::Snapshot,
+    from_index: usize,
+    guard: &Address,
+) -> EventCounts {
+    let guard_address: soroban_sdk::xdr::ScAddress = guard.into();
+    let guard_id = match guard_address {
+        soroban_sdk::xdr::ScAddress::Contract(id) => id,
+        _ => panic!("guard is a contract address"),
+    };
+    let mut counts = EventCounts {
+        committed_contract: 0,
+        failed_call_contract: 0,
+        diagnostic: 0,
+        committed_exit_receipt: 0,
+        failed_call_exit_receipt: 0,
+    };
+    assert!(
+        snapshot.events.0.len() >= from_index,
+        "host snapshot event log must be append-only across an invocation"
+    );
+    for entry in snapshot.events.0.iter().skip(from_index) {
+        let soroban_sdk::xdr::ContractEventBody::V0(body) = &entry.event.body;
+        let is_exit_topic = entry.event.contract_id.as_ref() == Some(&guard_id)
+            && matches!(
+                body.topics.first(),
+                Some(soroban_sdk::xdr::ScVal::Symbol(topic))
+                    if topic.0.as_slice() == b"exit_v1"
+            );
+        match entry.event.type_ {
+            soroban_sdk::xdr::ContractEventType::Contract => {
+                if entry.failed_call {
+                    counts.failed_call_contract += 1;
+                    if is_exit_topic {
+                        counts.failed_call_exit_receipt += 1;
+                    }
+                } else {
+                    counts.committed_contract += 1;
+                    if is_exit_topic {
+                        counts.committed_exit_receipt += 1;
+                    }
+                }
+            }
+            soroban_sdk::xdr::ContractEventType::Diagnostic => {
+                counts.diagnostic += 1;
+            }
+            soroban_sdk::xdr::ContractEventType::System => {}
+        }
+    }
+    counts
+}
+
+/// Issue #27. Verifies that a deliberately failing final `min_receive` check
+/// rolls back ledger state and emits no committed contract event and no
+/// `exit_v1` withdrawal receipt event (distinguishing host diagnostics and
+/// rolled-back failed-call events from committed contract events).
+///
+/// Host coverage only: runs the compiled guard and upstream WASM in a
+/// controlled Soroban host, not a newly observed testnet result.
 #[test]
 fn final_minimum_rolls_back_every_ledger_entry_after_both_swaps() {
+    use soroban_sdk::testutils::Events as _;
+
     let f = fixture(FixtureCase::TwoAssetsWithSeparateSettlement);
-    let mut i = f.intent.clone();
-    i.min_receive = 100_000_000_000;
-    authorize(&f, &i);
+    let failing_min_receive: i128 = 100_000_000_000;
+    let mut failing_intent = f.intent.clone();
+    failing_intent.min_receive = failing_min_receive;
+    authorize(&f, &failing_intent);
+
+    let shares_before = vault_share_balances(&f);
+    assert_eq!(shares_before.guard, 0);
     let before = f.env.to_snapshot();
+    let before_counts = event_counts_since(&before, 0, &f.guard);
+    assert_eq!(before_counts.committed_exit_receipt, 0);
+    assert_eq!(before_counts.failed_call_exit_receipt, 0);
+    assert!(f
+        .env
+        .events()
+        .all()
+        .filter_by_contract(&f.guard)
+        .events()
+        .is_empty());
+
     assert_eq!(
-        GuardClient::new(&f.env, &f.guard).try_execute_exit(&i),
+        GuardClient::new(&f.env, &f.guard).try_execute_exit(&failing_intent),
         Err(Ok(soroban_sdk::Error::from_contract_error(
             Error::OutcomeBelowMinimum as u32
         )))
     );
+
+    let after_failure = f.env.to_snapshot();
     assert_ledger_restored!(
         before,
-        f.env.to_snapshot(),
+        after_failure,
         "final_minimum_rolls_back_every_ledger_entry_after_both_swaps"
     );
+    assert!(
+        f.env
+            .events()
+            .all()
+            .filter_by_contract(&f.guard)
+            .events()
+            .is_empty(),
+        "failed minimum exit must publish no committed guard events"
+    );
+    let failure_delta = event_counts_since(&after_failure, before.events.0.len(), &f.guard);
+    assert_eq!(
+        failure_delta.committed_contract, 0,
+        "failed minimum exit must commit no contract events: {failure_delta:?}"
+    );
+    assert_eq!(
+        failure_delta.committed_exit_receipt, 0,
+        "failed minimum exit must commit no exit_v1 receipt event: {failure_delta:?}"
+    );
+    assert_eq!(
+        failure_delta.failed_call_exit_receipt, 0,
+        "failed minimum exit must not reach exit_v1 emission even in a failed frame: {failure_delta:?}"
+    );
+    assert!(
+        failure_delta.failed_call_contract + failure_delta.diagnostic > 0,
+        "expected non-committed host diagnostic or failed-call events from the rolled-back exit: {failure_delta:?}"
+    );
+    let after_failure_total = event_counts_since(&after_failure, 0, &f.guard);
+    assert_eq!(after_failure_total.committed_exit_receipt, 0);
+    assert_eq!(after_failure_total.failed_call_exit_receipt, 0);
+    let shares_after_failure = vault_share_balances(&f);
+    assert_eq!(
+        shares_after_failure, shares_before,
+        "failed minimum exit must leave owner, guard and vault share balances unchanged"
+    );
+
     // Marker also rolled back: same intent succeeds with reviewed attainable bounds.
+    f.env.as_contract(&f.guard, || {
+        assert!(!f
+            .env
+            .storage()
+            .temporary()
+            .has(&Key::Used(f.owner.clone(), failing_intent.intent_id.clone())));
+    });
     authorize(&f, &f.intent);
-    GuardClient::new(&f.env, &f.guard).execute_exit(&f.intent);
+    let receipt = GuardClient::new(&f.env, &f.guard).execute_exit(&f.intent);
+    let after_success = f.env.to_snapshot();
+
+    assert_eq!(receipt.intent_id, f.intent.intent_id);
+    assert_eq!(receipt.owner, f.owner);
+    assert_eq!(receipt.shares_spent, f.intent.shares);
+    assert!(receipt.received >= f.intent.min_receive);
+    assert!(receipt.received < failing_min_receive);
+    assert_eq!(receipt.withdrawn.len(), f.assets.len());
+    assert_eq!(receipt.swapped_out.len(), f.assets.len());
+    assert_eq!(receipt.ledger, f.env.ledger().sequence());
+    assert_eq!(receipt.timestamp, f.env.ledger().timestamp());
+
+    let success_delta = event_counts_since(&after_success, after_failure.events.0.len(), &f.guard);
+    assert_eq!(
+        success_delta.committed_exit_receipt, 1,
+        "attainable exit must commit exactly one exit_v1 receipt event: {success_delta:?}"
+    );
+    assert_eq!(
+        success_delta.failed_call_exit_receipt, 0,
+        "attainable exit must not record a failed-call exit_v1 event: {success_delta:?}"
+    );
+    assert!(success_delta.committed_contract >= 1);
+    let after_success_total = event_counts_since(&after_success, 0, &f.guard);
+    assert_eq!(after_success_total.committed_exit_receipt, 1);
+    assert_eq!(after_success_total.failed_call_exit_receipt, 0);
+    assert_eq!(
+        f.env.events().all().filter_by_contract(&f.guard),
+        vec![
+            &f.env,
+            (
+                f.guard.clone(),
+                vec![
+                    &f.env,
+                    soroban_sdk::Symbol::new(&f.env, "exit_v1").into_val(&f.env),
+                ],
+                receipt.clone().into_val(&f.env),
+            ),
+        ]
+    );
+    let shares_after_success = vault_share_balances(&f);
+    assert_eq!(
+        shares_after_success,
+        VaultShareBalances {
+            owner: shares_before.owner - receipt.shares_spent,
+            guard: shares_before.guard,
+            vault: shares_before.vault,
+        }
+    );
 }
 #[test]
 fn missing_root_authority_fails_without_ledger_changes() {
@@ -1383,4 +1706,275 @@ fn rollback_report_names_the_drifting_entry_type() {
         before_event.events.0.len() + 1,
         "the host keeps the event in the snapshot even though nothing moved"
     );
+}
+
+/// Issue #13. Verifies withdrawal determinism across two independent Soroban
+/// host copies for each named route fixture (plus a deliberately failing
+/// `min_receive` rejection). Order-independent amounts, deltas and outcomes are
+/// compared across hosts, while addresses and hashes are checked strictly as
+/// each fixture's own identity.
+///
+/// Host coverage only: runs the compiled guard and upstream WASM in a
+/// controlled Soroban host, not a newly observed testnet result.
+#[test]
+fn withdrawal_determinism_across_independent_fixture_copies() {
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    struct WithdrawalOutcome {
+        shares_spent: i128,
+        received: i128,
+        withdrawn_sorted: std::vec::Vec<i128>,
+        swapped_out_sorted: std::vec::Vec<i128>,
+        ledger: u32,
+        timestamp: u64,
+        owner_share_delta: i128,
+        guard_share_delta: i128,
+        vault_share_delta: i128,
+        owner_settlement_delta: i128,
+        guard_settlement_delta: i128,
+        owner_non_settlement_deltas_sorted: std::vec::Vec<i128>,
+        guard_asset_deltas_sorted: std::vec::Vec<i128>,
+        replay_marker_present: bool,
+        committed_exit_receipt_events: usize,
+    }
+
+    fn run_exit_outcome(f: &Fixture, label: &str) -> WithdrawalOutcome {
+        use soroban_sdk::testutils::Events as _;
+        use soroban_sdk::xdr::ToXdr;
+
+        let shares_before = vault_share_balances(f);
+        let owner_settlement =
+            AssetBalanceCheck::capture(&f.env, "owner", &f.owner, "settlement", &f.settlement);
+        let guard_settlement =
+            AssetBalanceCheck::capture(&f.env, "guard", &f.guard, "settlement", &f.settlement);
+        let mut owner_assets = std::vec::Vec::new();
+        let mut guard_assets = std::vec::Vec::new();
+        for (n, a) in f.assets.iter().enumerate() {
+            let asset_label = std::format!("asset[{n}]");
+            owner_assets.push(AssetBalanceCheck::capture(
+                &f.env,
+                "owner",
+                &f.owner,
+                &asset_label,
+                &a,
+            ));
+            guard_assets.push(AssetBalanceCheck::capture(
+                &f.env,
+                "guard",
+                &f.guard,
+                &asset_label,
+                &a,
+            ));
+        }
+
+        let expected_profile_hash = GuardClient::new(&f.env, &f.guard).profile_hash();
+        let expected_intent_hash: BytesN<32> = f
+            .env
+            .crypto()
+            .sha256(&f.intent.clone().to_xdr(&f.env))
+            .into();
+        authorize(f, &f.intent);
+        let before = f.env.to_snapshot();
+        let receipt = GuardClient::new(&f.env, &f.guard).execute_exit(&f.intent);
+        let after = f.env.to_snapshot();
+
+        assert_eq!(
+            f.env.events().all().filter_by_contract(&f.guard),
+            vec![
+                &f.env,
+                (
+                    f.guard.clone(),
+                    vec![
+                        &f.env,
+                        soroban_sdk::Symbol::new(&f.env, "exit_v1").into_val(&f.env),
+                    ],
+                    receipt.clone().into_val(&f.env),
+                ),
+            ],
+            "{label}: committed guard event must match the returned receipt"
+        );
+
+        // Addresses and hashes are validated strictly as this fixture's own identities.
+        assert_eq!(receipt.intent_id, f.intent.intent_id, "{label}: intent_id");
+        assert_eq!(receipt.intent_hash, expected_intent_hash, "{label}: intent_hash");
+        assert_eq!(receipt.profile_hash, f.intent.profile_hash, "{label}: profile_hash");
+        assert_eq!(receipt.profile_hash, expected_profile_hash, "{label}: guard profile_hash");
+        assert_eq!(receipt.owner, f.owner, "{label}: owner");
+        assert_eq!(receipt.withdrawn.len(), f.assets.len(), "{label}: withdrawn len");
+        assert_eq!(receipt.swapped_out.len(), f.assets.len(), "{label}: swapped_out len");
+
+        let events = event_counts_since(&after, before.events.0.len(), &f.guard);
+        assert_eq!(events.committed_exit_receipt, 1, "{label}: {events:?}");
+        assert_eq!(events.failed_call_exit_receipt, 0, "{label}: {events:?}");
+
+        let shares_after = vault_share_balances(f);
+        let owner_share_delta = shares_after
+            .owner
+            .checked_sub(shares_before.owner)
+            .unwrap();
+        let guard_share_delta = shares_after
+            .guard
+            .checked_sub(shares_before.guard)
+            .unwrap();
+        let vault_share_delta = shares_after
+            .vault
+            .checked_sub(shares_before.vault)
+            .unwrap();
+        assert_eq!(owner_share_delta, -receipt.shares_spent, "{label}: owner share delta");
+        assert_eq!(guard_share_delta, 0, "{label}: guard share delta");
+        assert_eq!(vault_share_delta, 0, "{label}: vault share delta");
+
+        let owner_settlement_after = owner_settlement.assert_delta(&f.env, receipt.received);
+        let owner_settlement_delta = owner_settlement_after
+            .checked_sub(owner_settlement.before)
+            .unwrap();
+        let guard_settlement_after = guard_settlement.assert_delta(&f.env, 0);
+        let guard_settlement_delta = guard_settlement_after
+            .checked_sub(guard_settlement.before)
+            .unwrap();
+
+        let mut owner_non_settlement_deltas_sorted = std::vec::Vec::new();
+        for check in &owner_assets {
+            let expected = if check.asset == f.settlement {
+                receipt.received
+            } else {
+                0
+            };
+            let after_bal = check.assert_delta(&f.env, expected);
+            if check.asset != f.settlement {
+                owner_non_settlement_deltas_sorted
+                    .push(after_bal.checked_sub(check.before).unwrap());
+            }
+        }
+        owner_non_settlement_deltas_sorted.sort();
+
+        let mut guard_asset_deltas_sorted = std::vec::Vec::new();
+        for check in &guard_assets {
+            let after_bal = check.assert_delta(&f.env, 0);
+            guard_asset_deltas_sorted.push(after_bal.checked_sub(check.before).unwrap());
+        }
+        guard_asset_deltas_sorted.sort();
+
+        let mut withdrawn_sorted: std::vec::Vec<i128> = receipt.withdrawn.iter().collect();
+        withdrawn_sorted.sort();
+        let mut swapped_out_sorted: std::vec::Vec<i128> = receipt.swapped_out.iter().collect();
+        swapped_out_sorted.sort();
+
+        let replay_marker_present = f.env.as_contract(&f.guard, || {
+            f.env
+                .storage()
+                .temporary()
+                .has(&Key::Used(f.owner.clone(), f.intent.intent_id.clone()))
+        });
+
+        WithdrawalOutcome {
+            shares_spent: receipt.shares_spent,
+            received: receipt.received,
+            withdrawn_sorted,
+            swapped_out_sorted,
+            ledger: receipt.ledger,
+            timestamp: receipt.timestamp,
+            owner_share_delta,
+            guard_share_delta,
+            vault_share_delta,
+            owner_settlement_delta,
+            guard_settlement_delta,
+            owner_non_settlement_deltas_sorted,
+            guard_asset_deltas_sorted,
+            replay_marker_present,
+            committed_exit_receipt_events: events.committed_exit_receipt,
+        }
+    }
+
+    for (label, case) in [
+        (
+            "two_assets_separate_settlement",
+            FixtureCase::TwoAssetsWithSeparateSettlement,
+        ),
+        (
+            "two_assets_settlement_underlying",
+            FixtureCase::TwoAssetsWithSettlementUnderlying,
+        ),
+        (
+            "one_asset_separate_settlement",
+            FixtureCase::OneAssetWithSeparateSettlement,
+        ),
+    ] {
+        let first = fixture(case);
+        let second = fixture(case);
+        let first_outcome = run_exit_outcome(&first, label);
+        let second_outcome = run_exit_outcome(&second, label);
+
+        assert_eq!(
+            first_outcome, second_outcome,
+            "independent host copies diverged for {label}"
+        );
+        assert_eq!(first_outcome.shares_spent, 1_000_000_000);
+        assert!(first_outcome.received > 0);
+        assert!(first_outcome.replay_marker_present);
+        assert_eq!(first_outcome.committed_exit_receipt_events, 1);
+    }
+
+    // Failure determinism across two independent hosts with the same named failing minimum.
+    let failing_min_receive: i128 = 100_000_000_000;
+    let mut failure_outcomes = std::vec::Vec::new();
+    for copy_label in ["first_host", "second_host"] {
+        use soroban_sdk::testutils::Events as _;
+
+        let f = fixture(FixtureCase::TwoAssetsWithSeparateSettlement);
+        let mut failing_intent = f.intent.clone();
+        failing_intent.min_receive = failing_min_receive;
+        let shares_before = vault_share_balances(&f);
+        let owner_settlement =
+            AssetBalanceCheck::capture(&f.env, "owner", &f.owner, "settlement", &f.settlement);
+        let guard_settlement =
+            AssetBalanceCheck::capture(&f.env, "guard", &f.guard, "settlement", &f.settlement);
+
+        authorize(&f, &failing_intent);
+        let before = f.env.to_snapshot();
+        let result = GuardClient::new(&f.env, &f.guard).try_execute_exit(&failing_intent);
+        let after = f.env.to_snapshot();
+
+        assert!(
+            f.env
+                .events()
+                .all()
+                .filter_by_contract(&f.guard)
+                .events()
+                .is_empty(),
+            "{copy_label}: failed minimum exit must publish no committed guard events"
+        );
+        assert_eq!(
+            result,
+            Err(Ok(soroban_sdk::Error::from_contract_error(
+                Error::OutcomeBelowMinimum as u32
+            ))),
+            "{copy_label}: expected OutcomeBelowMinimum"
+        );
+        assert_ledger_restored!(before, after, "determinism failure {copy_label}");
+        let events = event_counts_since(&after, before.events.0.len(), &f.guard);
+        assert_eq!(events.committed_contract, 0, "{copy_label}: {events:?}");
+        assert_eq!(events.committed_exit_receipt, 0, "{copy_label}: {events:?}");
+        assert_eq!(events.failed_call_exit_receipt, 0, "{copy_label}: {events:?}");
+
+        let shares_after = vault_share_balances(&f);
+        assert_eq!(shares_after, shares_before, "{copy_label}: shares unchanged");
+        owner_settlement.assert_delta(&f.env, 0);
+        guard_settlement.assert_delta(&f.env, 0);
+        let replay_marker_present = f.env.as_contract(&f.guard, || {
+            f.env
+                .storage()
+                .temporary()
+                .has(&Key::Used(f.owner.clone(), failing_intent.intent_id.clone()))
+        });
+        assert!(!replay_marker_present, "{copy_label}: replay marker rolled back");
+
+        failure_outcomes.push((
+            Error::OutcomeBelowMinimum as u32,
+            events.committed_contract,
+            events.committed_exit_receipt,
+            events.failed_call_exit_receipt,
+            replay_marker_present,
+        ));
+    }
+    assert_eq!(failure_outcomes[0], failure_outcomes[1]);
 }
