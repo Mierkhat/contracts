@@ -9,6 +9,7 @@ spec.loader.exec_module(abi)
 ROOT = abi.ROOT
 GUARD = (ROOT / "guard/src/types.rs").read_text()
 MIGRATION = (ROOT / "migration/src/types.rs").read_text()
+MIGRATION_VECTORS = json.loads((ROOT / "evidence/migration-host-fixture.json").read_text())
 
 
 def shapes(guard=GUARD, migration=MIGRATION):
@@ -62,6 +63,10 @@ class SourceShapeTests(unittest.TestCase):
 class VectorTests(unittest.TestCase):
     vectors = json.loads((ROOT / "evidence/host-fixture.json").read_text())
 
+    @staticmethod
+    def _scval(kind, payload=b""):
+        return (kind.to_bytes(4, "big") + payload).hex()
+
     def test_public_vectors_match_guard_types(self):
         abi.check_vectors(abi.parse_types(GUARD), self.vectors)
 
@@ -81,6 +86,120 @@ class VectorTests(unittest.TestCase):
             abi.check_vectors(types, dict(self.vectors, receipt_xdr_hex=self.vectors["receipt_xdr_hex"][:-16]))
         with self.assertRaises(ValueError):
             abi.check_vectors(types, {k: v for k, v in self.vectors.items() if k != "profile_xdr_hex"})
+
+    def test_migration_vectors_match_migration_types(self):
+        decoded = abi.check_vectors(
+            abi.parse_types(MIGRATION), MIGRATION_VECTORS, abi.MIGRATION_VECTORS
+        )
+        profile = decoded["profile_xdr_hex"]
+        intent = decoded["intent_xdr_hex"]
+        receipt = decoded["receipt_xdr_hex"]
+        self.assertEqual(profile["destination"]["address"], receipt["destination"])
+        self.assertEqual(len(profile["destination_assets"]), 2)
+        self.assertEqual(intent["exit"]["intent_id"], receipt["intent_id"])
+        self.assertEqual(intent["exit"]["owner"], receipt["owner"])
+        self.assertEqual(intent["exit"]["recipient"], receipt["owner"])
+        self.assertEqual(receipt["refunds"], [300586866, 0, 492054606])
+        self.assertEqual(receipt["converted"], [401184060, 100597194])
+        self.assertEqual(receipt["destination_shares"], 201194388)
+
+    def test_migration_vector_with_changed_field_or_kind_fails(self):
+        types = abi.parse_types(MIGRATION)
+        renamed = dict(
+            MIGRATION_VECTORS,
+            receipt_xdr_hex=MIGRATION_VECTORS["receipt_xdr_hex"].replace(
+                b"destination_shares".hex(), b"destination_sharez".hex()
+            ),
+        )
+        self.assertNotEqual(renamed, MIGRATION_VECTORS)
+        with self.assertRaises(ValueError):
+            abi.check_vectors(types, renamed, abi.MIGRATION_VECTORS)
+        drifted = abi.parse_types(
+            MIGRATION.replace("pub destination_shares: i128", "pub destination_shares: u64")
+        )
+        with self.assertRaises(ValueError):
+            abi.check_vectors(drifted, MIGRATION_VECTORS, abi.MIGRATION_VECTORS)
+
+    def test_migration_vector_truncated_missing_or_trailing_fails(self):
+        types = abi.parse_types(MIGRATION)
+        with self.assertRaises(ValueError):
+            abi.check_vectors(
+                types,
+                dict(MIGRATION_VECTORS, receipt_xdr_hex=MIGRATION_VECTORS["receipt_xdr_hex"][:-16]),
+                abi.MIGRATION_VECTORS,
+            )
+        with self.assertRaises(ValueError):
+            abi.check_vectors(
+                types,
+                {k: v for k, v in MIGRATION_VECTORS.items() if k != "intent_xdr_hex"},
+                abi.MIGRATION_VECTORS,
+            )
+        with self.assertRaises(ValueError):
+            abi.check_vectors(
+                types,
+                dict(MIGRATION_VECTORS, profile_xdr_hex=MIGRATION_VECTORS["profile_xdr_hex"] + "00"),
+                abi.MIGRATION_VECTORS,
+            )
+
+    def test_decoder_preserves_boolean_signed_and_fixed_bytes_values(self):
+        self.assertEqual(abi.Reader(bytes.fromhex(self._scval(abi.SCV_BOOL, b"\0\0\0\1"))).value(), (abi.SCV_BOOL, True))
+        self.assertEqual(abi.Reader(bytes.fromhex(self._scval(abi.SCV_BOOL, b"\0\0\0\0"))).value(), (abi.SCV_BOOL, False))
+        with self.assertRaises(ValueError):
+            abi.Reader(bytes.fromhex(self._scval(abi.SCV_BOOL, b"\0\0\0\2"))).value()
+        self.assertEqual(abi.Reader(bytes.fromhex(self._scval(abi.SCV_U32, b"\0\0\0*"))).value(), (abi.SCV_U32, 42))
+        self.assertEqual(abi.Reader(bytes.fromhex(self._scval(abi.SCV_I32, b"\xff\xff\xff\xff"))).value(), (abi.SCV_I32, -1))
+        self.assertEqual(
+            abi.Reader(bytes.fromhex(self._scval(abi.SCV_I64, b"\xff" * 8))).value(),
+            (abi.SCV_I64, -1),
+        )
+        self.assertEqual(
+            abi.Reader(bytes.fromhex(self._scval(abi.SCV_I128, b"\xff" * 16))).value(),
+            (abi.SCV_I128, -1),
+        )
+
+        types = {"Packet": ("struct", [("flag", "bool"), ("payload", "BytesN<4>")])}
+        packet = (
+            abi.SCV_MAP,
+            [
+                ((abi.SCV_SYMBOL, "flag"), (abi.SCV_BOOL, True)),
+                ((abi.SCV_SYMBOL, "payload"), (abi.SCV_BYTES, b"\x01\x02\x03\x04")),
+            ],
+        )
+        decoded = abi.decode_typed(types, "Packet", packet)
+        self.assertEqual(decoded, {"flag": True, "payload": "01020304"})
+        abi.check_value(types, "Packet", packet, "Packet")
+        bad_payload = (
+            abi.SCV_MAP,
+            [
+                ((abi.SCV_SYMBOL, "flag"), (abi.SCV_BOOL, True)),
+                ((abi.SCV_SYMBOL, "payload"), (abi.SCV_BYTES, b"\x01\x02\x03")),
+            ],
+        )
+        with self.assertRaises(ValueError):
+            abi.check_value(types, "Packet", bad_payload, "Packet")
+
+    def test_struct_keys_must_be_symbols_and_canonical(self):
+        types = {"Packet": ("struct", [("a", "u32"), ("b", "u32")])}
+        good = (
+            abi.SCV_MAP,
+            [
+                ((abi.SCV_SYMBOL, "a"), (abi.SCV_U32, 1)),
+                ((abi.SCV_SYMBOL, "b"), (abi.SCV_U32, 2)),
+            ],
+        )
+        abi.check_value(types, "Packet", good, "Packet")
+        reordered = (abi.SCV_MAP, list(reversed(good[1])))
+        with self.assertRaises(ValueError):
+            abi.check_value(types, "Packet", reordered, "Packet")
+        non_symbol = (
+            abi.SCV_MAP,
+            [
+                ((abi.SCV_U32, 1), (abi.SCV_U32, 1)),
+                ((abi.SCV_SYMBOL, "b"), (abi.SCV_U32, 2)),
+            ],
+        )
+        with self.assertRaises(ValueError):
+            abi.check_value(types, "Packet", non_symbol, "Packet")
 
 
 if __name__ == "__main__":
