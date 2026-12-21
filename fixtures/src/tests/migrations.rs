@@ -1111,6 +1111,191 @@ fn fresh_intent_after_idle_ledgers_executes_within_new_bounds() {
     assert!(!intent_reserved(&f, &guard, &original));
 }
 
+// Receipt token order, as the guard builds it: source assets in vault order, then
+// the settlement asset if it is not already a source asset, then any destination
+// asset the earlier passes did not already track. An asset that is both withdrawn
+// and deposited appears once, at its source position.
+fn expected_refund_assets(f: &Fixture, guard: &Address) -> std::vec::Vec<Address> {
+    let e = &f.env;
+    let mp = MigrationClient::new(e, guard).profile();
+    let mut tokens: std::vec::Vec<Address> = std::vec::Vec::new();
+    for r in mp.source.assets.iter() {
+        tokens.push(r.asset);
+    }
+    if !tokens.contains(&mp.source.settlement) {
+        tokens.push(mp.source.settlement.clone());
+    }
+    for a in mp.destination_assets.iter() {
+        if !tokens.contains(&a.asset) {
+            tokens.push(a.asset.clone());
+        }
+    }
+    tokens
+}
+
+#[test]
+fn refund_indexes_cover_routes_that_return_no_refund() {
+    let (f, _destination, guard, draft) = setup(true);
+    let e = &f.env;
+    let expected = expected_refund_assets(&f, &guard);
+    let owner_before: std::vec::Vec<i128> = expected
+        .iter()
+        .map(|a| token::Client::new(e, a).balance(&f.owner))
+        .collect();
+
+    auth(&f, &guard, &draft);
+    let receipt = MigrationClient::new(e, &guard).execute_migration(&draft);
+
+    // One positional entry per tracked asset, including assets whose route
+    // refunded nothing: no entry is dropped and no index shifts.
+    assert_eq!(
+        receipt.refund_assets.len(),
+        receipt.refunds.len(),
+        "refund_assets and refunds disagree"
+    );
+    assert_eq!(receipt.refund_assets, Vec::from_slice(e, &expected));
+
+    let mut zero = 0u32;
+    let mut positive = 0u32;
+    for (i, asset) in receipt.refund_assets.iter().enumerate() {
+        let refund = receipt.refunds.get(i as u32).expect("missing refund index");
+        let after = token::Client::new(e, &asset).balance(&f.owner);
+        assert_eq!(
+            after - owner_before[i],
+            refund,
+            "owner refund does not match index {i}"
+        );
+        assert_eq!(
+            token::Client::new(e, &asset).balance(&guard),
+            0,
+            "index {i} left a residual balance at the guard"
+        );
+        if refund == 0 {
+            zero += 1;
+        } else {
+            positive += 1;
+        }
+    }
+    assert!(
+        zero >= 2,
+        "expected valid routes that refund nothing to keep an index, saw {zero}"
+    );
+    assert!(
+        positive >= 1,
+        "expected the settlement route to refund the unspent balance, saw {positive}"
+    );
+    assert_eq!(
+        receipt.refund_assets.get(0),
+        Some(f.assets.get(0).unwrap()),
+        "the first refund index is the first source asset"
+    );
+}
+
+/// #55: a route that commits no refund for an asset is a success with a full
+/// refund index vector, which is a different state from a rejected migration.
+/// The rejected case has no receipt at all, so a client must not read "no
+/// refund" out of the absence of receipt evidence.
+#[test]
+fn a_zero_refund_route_is_not_the_same_state_as_a_rejected_migration() {
+    let (f, _destination, guard, draft) = setup(true);
+    auth(&f, &guard, &draft);
+    assert_eq!(migration_event_count(&f, &guard), 0);
+    let receipt = MigrationClient::new(&f.env, &guard).execute_migration(&draft);
+    assert_eq!(migration_event_count(&f, &guard), 1);
+    assert!(
+        receipt.refunds.iter().any(|r| r == 0),
+        "expected a zero refund"
+    );
+    assert_eq!(receipt.refunds.len(), receipt.refund_assets.len());
+
+    // Same route, one ledger past the deadline: the call is rejected before any
+    // balance moves and no receipt is emitted, so nothing is reported as refunded.
+    let (f, _destination, guard, draft) = setup(true);
+    auth(&f, &guard, &draft);
+    f.env.ledger().with_mut(|ledger| {
+        ledger.timestamp = draft.exit.valid_before_time;
+    });
+    assert_eq!(
+        MigrationClient::new(&f.env, &guard).try_execute_migration(&draft),
+        Err(Ok(soroban_sdk::Error::from_contract_error(1003)))
+    );
+    assert_eq!(migration_event_count(&f, &guard), 0);
+}
+
+#[test]
+fn refund_receipt_order_is_stable_when_source_and_destination_assets_overlap() {
+    for multi in [false, true] {
+        let (f, _destination, guard, draft) = setup(multi);
+        let e = &f.env;
+        let expected = expected_refund_assets(&f, &guard);
+        auth(&f, &guard, &draft);
+        let receipt = MigrationClient::new(e, &guard).execute_migration(&draft);
+        let mp = MigrationClient::new(e, &guard).profile();
+
+        // Overlap is collapsed: an asset withdrawn from the source and deposited
+        // into the destination is listed once, at its source position.
+        assert_eq!(receipt.refund_assets, Vec::from_slice(e, &expected));
+        let mut unique: std::vec::Vec<Address> = std::vec::Vec::new();
+        for asset in receipt.refund_assets.iter() {
+            assert!(
+                !unique.contains(&asset),
+                "refund_assets lists an asset twice: {asset:?}"
+            );
+            unique.push(asset);
+        }
+        assert_eq!(unique.len(), expected.len());
+
+        let mut source_count = 0u32;
+        for r in mp.source.assets.iter() {
+            assert_eq!(
+                receipt.refund_assets.first_index_of(&r.asset),
+                Some(source_count),
+                "source asset {source_count} is not at its source index"
+            );
+            source_count += 1;
+        }
+        // A destination asset the source never held is appended after the source
+        // block (the settlement asset may occupy the slot right after it), so the
+        // destination routes never shift a source refund index.
+        let mut appended = 0u32;
+        for a in mp.destination_assets.iter() {
+            let index = receipt
+                .refund_assets
+                .first_index_of(&a.asset)
+                .expect("destination asset missing from refund_assets");
+            let mut is_source = false;
+            for r in mp.source.assets.iter() {
+                if r.asset == a.asset {
+                    is_source = true;
+                }
+            }
+            if !is_source && a.asset != mp.source.settlement {
+                assert!(
+                    index >= source_count,
+                    "destination only asset sits inside the source block"
+                );
+                appended += 1;
+            }
+        }
+        assert_eq!(
+            receipt.refunds.len(),
+            receipt.refund_assets.len(),
+            "refund indexes drift from the asset order"
+        );
+        if multi {
+            assert_eq!(appended, 1, "expected one destination only asset");
+            assert_eq!(receipt.refund_assets.len(), source_count + 2);
+        } else {
+            assert_eq!(receipt.refund_assets.len(), source_count + 1);
+            assert_eq!(
+                receipt.refund_assets.get(source_count),
+                Some(mp.source.settlement.clone()),
+                "the settlement asset follows the source block"
+            );
+        }
+    }
+}
+
 #[test]
 fn successful_migration_emits_one_guard_event_with_the_committed_receipt() {
     let (f, destination, guard, draft) = setup(true);

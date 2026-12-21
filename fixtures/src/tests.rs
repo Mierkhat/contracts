@@ -7,6 +7,7 @@ use soroban_sdk::{
     token, vec, Address, BytesN, Env, IntoVal, Map, String, Vec,
 };
 
+mod abi;
 mod migrations;
 
 mod vault {
@@ -776,11 +777,10 @@ fn final_minimum_rolls_back_every_ledger_entry_after_both_swaps() {
 
     // Marker also rolled back: same intent succeeds with reviewed attainable bounds.
     f.env.as_contract(&f.guard, || {
-        assert!(!f
-            .env
-            .storage()
-            .temporary()
-            .has(&Key::Used(f.owner.clone(), failing_intent.intent_id.clone())));
+        assert!(!f.env.storage().temporary().has(&Key::Used(
+            f.owner.clone(),
+            failing_intent.intent_id.clone()
+        )));
     });
     authorize(&f, &f.intent);
     let receipt = GuardClient::new(&f.env, &f.guard).execute_exit(&f.intent);
@@ -1202,7 +1202,10 @@ fn signed_deadline_boundaries_final_valid_and_first_excluded() {
     authorize(&maximum_ledger_fixture, &max_ledger_intent);
     let receipt = GuardClient::new(&maximum_ledger_fixture.env, &maximum_ledger_fixture.guard)
         .execute_exit(&max_ledger_intent);
-    assert_eq!((receipt.ledger, receipt.timestamp), (start_ledger, start_time));
+    assert_eq!(
+        (receipt.ledger, receipt.timestamp),
+        (start_ledger, start_time)
+    );
 
     // The maximum deadline remains exclusive when the host reaches it.
     let exclusive_deadline_fixture = fixture(FixtureCase::TwoAssetsWithSeparateSettlement);
@@ -1228,10 +1231,7 @@ fn signed_deadline_boundaries_final_valid_and_first_excluded() {
     // One past the configured maximum is refused before any write.
     let beyond_maximum_fixture = fixture(FixtureCase::TwoAssetsWithSeparateSettlement);
     let mut beyond_maximum_intent = beyond_maximum_fixture.intent.clone();
-    beyond_maximum_intent.valid_before_ledger = beyond_maximum_fixture
-        .env
-        .ledger()
-        .sequence()
+    beyond_maximum_intent.valid_before_ledger = beyond_maximum_fixture.env.ledger().sequence()
         + beyond_maximum_fixture.profile.max_ledgers
         + 1;
     expect_rejected(
@@ -1795,31 +1795,42 @@ fn withdrawal_determinism_across_independent_fixture_copies() {
 
         // Addresses and hashes are validated strictly as this fixture's own identities.
         assert_eq!(receipt.intent_id, f.intent.intent_id, "{label}: intent_id");
-        assert_eq!(receipt.intent_hash, expected_intent_hash, "{label}: intent_hash");
-        assert_eq!(receipt.profile_hash, f.intent.profile_hash, "{label}: profile_hash");
-        assert_eq!(receipt.profile_hash, expected_profile_hash, "{label}: guard profile_hash");
+        assert_eq!(
+            receipt.intent_hash, expected_intent_hash,
+            "{label}: intent_hash"
+        );
+        assert_eq!(
+            receipt.profile_hash, f.intent.profile_hash,
+            "{label}: profile_hash"
+        );
+        assert_eq!(
+            receipt.profile_hash, expected_profile_hash,
+            "{label}: guard profile_hash"
+        );
         assert_eq!(receipt.owner, f.owner, "{label}: owner");
-        assert_eq!(receipt.withdrawn.len(), f.assets.len(), "{label}: withdrawn len");
-        assert_eq!(receipt.swapped_out.len(), f.assets.len(), "{label}: swapped_out len");
+        assert_eq!(
+            receipt.withdrawn.len(),
+            f.assets.len(),
+            "{label}: withdrawn len"
+        );
+        assert_eq!(
+            receipt.swapped_out.len(),
+            f.assets.len(),
+            "{label}: swapped_out len"
+        );
 
         let events = event_counts_since(&after, before.events.0.len(), &f.guard);
         assert_eq!(events.committed_exit_receipt, 1, "{label}: {events:?}");
         assert_eq!(events.failed_call_exit_receipt, 0, "{label}: {events:?}");
 
         let shares_after = vault_share_balances(f);
-        let owner_share_delta = shares_after
-            .owner
-            .checked_sub(shares_before.owner)
-            .unwrap();
-        let guard_share_delta = shares_after
-            .guard
-            .checked_sub(shares_before.guard)
-            .unwrap();
-        let vault_share_delta = shares_after
-            .vault
-            .checked_sub(shares_before.vault)
-            .unwrap();
-        assert_eq!(owner_share_delta, -receipt.shares_spent, "{label}: owner share delta");
+        let owner_share_delta = shares_after.owner.checked_sub(shares_before.owner).unwrap();
+        let guard_share_delta = shares_after.guard.checked_sub(shares_before.guard).unwrap();
+        let vault_share_delta = shares_after.vault.checked_sub(shares_before.vault).unwrap();
+        assert_eq!(
+            owner_share_delta, -receipt.shares_spent,
+            "{label}: owner share delta"
+        );
         assert_eq!(guard_share_delta, 0, "{label}: guard share delta");
         assert_eq!(vault_share_delta, 0, "{label}: vault share delta");
 
@@ -1954,19 +1965,28 @@ fn withdrawal_determinism_across_independent_fixture_copies() {
         let events = event_counts_since(&after, before.events.0.len(), &f.guard);
         assert_eq!(events.committed_contract, 0, "{copy_label}: {events:?}");
         assert_eq!(events.committed_exit_receipt, 0, "{copy_label}: {events:?}");
-        assert_eq!(events.failed_call_exit_receipt, 0, "{copy_label}: {events:?}");
+        assert_eq!(
+            events.failed_call_exit_receipt, 0,
+            "{copy_label}: {events:?}"
+        );
 
         let shares_after = vault_share_balances(&f);
-        assert_eq!(shares_after, shares_before, "{copy_label}: shares unchanged");
+        assert_eq!(
+            shares_after, shares_before,
+            "{copy_label}: shares unchanged"
+        );
         owner_settlement.assert_delta(&f.env, 0);
         guard_settlement.assert_delta(&f.env, 0);
         let replay_marker_present = f.env.as_contract(&f.guard, || {
-            f.env
-                .storage()
-                .temporary()
-                .has(&Key::Used(f.owner.clone(), failing_intent.intent_id.clone()))
+            f.env.storage().temporary().has(&Key::Used(
+                f.owner.clone(),
+                failing_intent.intent_id.clone(),
+            ))
         });
-        assert!(!replay_marker_present, "{copy_label}: replay marker rolled back");
+        assert!(
+            !replay_marker_present,
+            "{copy_label}: replay marker rolled back"
+        );
 
         failure_outcomes.push((
             Error::OutcomeBelowMinimum as u32,
