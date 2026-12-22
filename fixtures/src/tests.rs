@@ -217,6 +217,24 @@ fn authorize(f: &Fixture, i: &ExitIntent) {
     }]);
 }
 #[test]
+fn profile_and_digest_are_stable_across_ledger_and_maintenance() {
+    let f = fixture(false, false);
+    let client = GuardClient::new(&f.env, &f.guard);
+
+    let profile_before = client.profile();
+    let digest_before = client.profile_hash();
+
+    f.env.ledger().with_mut(|ledger| {
+        ledger.sequence_number += 50;
+        ledger.timestamp += 50;
+    });
+    client.extend_life();
+
+    assert_eq!(client.profile(), profile_before);
+    assert_eq!(client.profile_hash(), digest_before);
+}
+
+#[test]
 fn composed_real_wasm_preserves_balances_and_authorization() {
     for (settlement, one) in [(false, false), (true, false), (false, true)] {
         let f = fixture(settlement, one);
