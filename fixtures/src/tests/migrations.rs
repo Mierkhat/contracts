@@ -146,6 +146,100 @@ fn setup_with_destination_reserve(
     e.mock_auths(&[]);
     (f, destination, guard, draft)
 }
+
+fn setup_direct_conversion_destination() -> (Fixture, Address, Address, MigrationIntent) {
+    let f = fixture(FixtureCase::TwoAssetsWithSeparateSettlement);
+    let e = &f.env;
+    e.mock_all_auths();
+    let admin = Address::generate(e);
+    let assets = f.assets.clone();
+    let configs = assets
+        .iter()
+        .map(|a| vault::AssetStrategySet {
+            address: a,
+            strategies: vec![e],
+        })
+        .collect::<std::vec::Vec<_>>();
+    let destination = e.register(
+        vault::WASM,
+        (
+            Vec::from_slice(e, &configs),
+            Map::from_array(
+                e,
+                [
+                    (0u32, admin.clone()),
+                    (1, admin.clone()),
+                    (2, admin.clone()),
+                    (3, admin.clone()),
+                ],
+            ),
+            0u32,
+            admin,
+            0u32,
+            f.profile.router.address.clone(),
+            Map::from_array(
+                e,
+                [
+                    (
+                        String::from_str(e, "name"),
+                        String::from_str(e, "Destination"),
+                    ),
+                    (String::from_str(e, "symbol"), String::from_str(e, "DST")),
+                ],
+            ),
+            false,
+        ),
+    );
+    let amounts = assets
+        .iter()
+        .map(|_| 10_000_000_000i128)
+        .collect::<std::vec::Vec<_>>();
+    let amounts = Vec::from_slice(e, &amounts);
+    vault::Client::new(e, &destination).deposit(&amounts, &amounts, &f.owner, &false);
+    let routes = assets
+        .iter()
+        .map(|a| {
+            let pair_address = router::Client::new(e, &f.profile.router.address)
+                .router_pair_for(&a, &f.settlement);
+            let p = pin(e, &pair_address, pair::WASM);
+            mierkhat_migration::AssetRoute {
+                asset: a,
+                pair: vec![
+                    e,
+                    mierkhat_migration::CodePin {
+                        address: p.address,
+                        wasm_hash: p.wasm_hash,
+                    },
+                ],
+            }
+        })
+        .collect::<std::vec::Vec<_>>();
+    let value: Val = f.profile.clone().into_val(e);
+    let source = mierkhat_migration::RouteProfile::try_from_val(e, &value).unwrap();
+    let dest_pin = pin(e, &destination, vault::WASM);
+    let profile = MigrationProfile {
+        source,
+        destination: mierkhat_migration::CodePin {
+            address: dest_pin.address,
+            wasm_hash: dest_pin.wasm_hash,
+        },
+        destination_assets: Vec::from_slice(e, &routes),
+    };
+    let guard = e.register(MIGRATION, (profile,));
+    let value: Val = f.intent.clone().into_val(e);
+    let mut exit = mierkhat_migration::ExitIntent::try_from_val(e, &value).unwrap();
+    exit.guard = guard.clone();
+    exit.profile_hash = MigrationClient::new(e, &guard).profile_hash();
+    let draft = MigrationIntent {
+        exit,
+        convert_inputs: vec![e, 400_000_000, 100_000_000],
+        min_deposit: vec![e, 1, 1],
+        min_destination_shares: 1,
+    };
+    e.mock_auths(&[]);
+    (f, destination, guard, draft)
+}
+
 fn auth(f: &Fixture, guard: &Address, draft: &MigrationIntent) {
     f.env.mock_auths(&[MockAuth {
         address: &f.owner,
@@ -162,6 +256,337 @@ fn auth(f: &Fixture, guard: &Address, draft: &MigrationIntent) {
         },
     }]);
 }
+#[test]
+fn direct_conversion_reconciles_receipt_with_destination_deltas() {
+    let (f, destination, guard, draft) = setup_direct_conversion_destination();
+    let e = &f.env;
+    let profile = MigrationClient::new(e, &guard).profile();
+    let destination_assets: std::vec::Vec<Address> = profile
+        .destination_assets
+        .iter()
+        .map(|route| route.asset)
+        .collect();
+    let first_asset = f.assets.get(0).unwrap();
+    let second_asset = f.assets.get(1).unwrap();
+    let expected_destination = std::vec![first_asset.clone(), second_asset.clone()];
+    assert_eq!(destination_assets, expected_destination);
+    let refund_assets = std::vec![first_asset, second_asset, f.settlement.clone()];
+    assert_eq!(refund_assets.len(), 3);
+    assert_eq!(destination_assets.len(), 2);
+
+    let destination_before: std::vec::Vec<i128> = destination_assets
+        .iter()
+        .map(|asset| token::Client::new(e, asset).balance(&destination))
+        .collect();
+    let owner_before: std::vec::Vec<i128> = refund_assets
+        .iter()
+        .map(|asset| token::Client::new(e, asset).balance(&f.owner))
+        .collect();
+    let guard_before: std::vec::Vec<i128> = refund_assets
+        .iter()
+        .map(|asset| token::Client::new(e, asset).balance(&guard))
+        .collect();
+    let source_shares_before = token::Client::new(e, &f.vault).balance(&f.owner);
+    let destination_shares_before = token::Client::new(e, &destination).balance(&f.owner);
+    assert_eq!(destination_before, std::vec![10_000_000_000, 10_000_000_000]);
+    assert_eq!(owner_before, std::vec![880_000_000_000, 880_000_000_000, 800_000_000_000]);
+    assert_eq!(guard_before, std::vec![0, 0, 0]);
+    assert_eq!(source_shares_before, 20_000_000_000);
+    assert_eq!(destination_shares_before, 20_000_000_000);
+
+    auth(&f, &guard, &draft);
+    let receipt = MigrationClient::new(e, &guard).execute_migration(&draft);
+
+    assert_eq!(receipt.destination, destination);
+    assert_eq!(receipt.owner, f.owner);
+    assert_eq!(receipt.refund_assets, Vec::from_slice(e, &refund_assets));
+    assert_eq!(receipt.deposited, vec![e, 100_597_194, 100_597_194]);
+    assert_eq!(receipt.converted, vec![e, 401_184_060, 100_597_194]);
+    assert_eq!(receipt.refunds, vec![e, 300_586_866, 0, 492_054_606]);
+    assert_eq!(receipt.destination_shares, 201_194_388);
+    assert_eq!(receipt.shares_spent, 1_000_000_000);
+    assert_eq!(receipt.received, 992_054_606);
+    assert_eq!(receipt.ledger, 100);
+    assert_eq!(receipt.timestamp, 1_000);
+
+    for (index, asset) in destination_assets.iter().enumerate() {
+        let deposited = receipt.deposited.get(index as u32).unwrap();
+        let converted = receipt.converted.get(index as u32).unwrap();
+        let refund_index = receipt.refund_assets.first_index_of(asset).unwrap();
+        let refund = receipt.refunds.get(refund_index).unwrap();
+        assert_eq!(
+            token::Client::new(e, asset).balance(&destination)
+                - destination_before.get(index).unwrap(),
+            deposited,
+            "destination token delta must equal the deposited receipt quantity"
+        );
+        assert_eq!(converted, deposited + refund);
+    }
+    for (index, asset) in refund_assets.iter().enumerate() {
+        let refund = receipt.refunds.get(index as u32).unwrap();
+        assert_eq!(
+            token::Client::new(e, asset).balance(&f.owner)
+                - owner_before.get(index).unwrap(),
+            refund,
+            "owner token delta must equal the recorded refund"
+        );
+        assert_eq!(
+            token::Client::new(e, asset).balance(&guard),
+            guard_before.get(index).unwrap(),
+            "migration executable must return to its starting token balances"
+        );
+    }
+    assert_eq!(
+        source_shares_before - token::Client::new(e, &f.vault).balance(&f.owner),
+        receipt.shares_spent
+    );
+    assert_eq!(
+        token::Client::new(e, &destination).balance(&f.owner) - destination_shares_before,
+        receipt.destination_shares
+    );
+}
+
+#[test]
+fn extend_life_preserves_migration_profile_digest_and_balances() {
+    let (f, destination, guard, _draft) = setup_direct_conversion_destination();
+    let e = &f.env;
+    let client = MigrationClient::new(e, &guard);
+    let profile = client.profile();
+    let profile_hash = client.profile_hash();
+    let destination_assets = vault::Client::new(e, &destination).get_assets();
+    let destination_assets_len = destination_assets.len();
+    let destination_asset_addresses: std::vec::Vec<Address> = destination_assets
+        .iter()
+        .map(|asset| asset.address)
+        .collect();
+    let destination_asset_strategies: std::vec::Vec<u32> = destination_assets
+        .iter()
+        .map(|asset| asset.strategies.len())
+        .collect();
+    let baseline = fixture_state(&f, &destination, &guard);
+
+    let instance_ttl = e
+        .as_contract(&guard, || e.storage().instance().get_ttl());
+    assert!(instance_ttl > 1);
+    e.ledger()
+        .with_mut(|ledger| ledger.sequence_number += instance_ttl - 2);
+    let instance_ttl_before = e
+        .as_contract(&guard, || e.storage().instance().get_ttl());
+
+    let unrelated = mierkhat_migration::Key::Used(
+        f.owner.clone(),
+        BytesN::from_array(e, &[8; 32]),
+    );
+    e.as_contract(&guard, || {
+        e.storage().temporary().set(&unrelated, &true);
+    });
+    let unrelated_ttl = e
+        .as_contract(&guard, || e.storage().temporary().get_ttl(&unrelated));
+
+    for _ in 0..3 {
+        client.extend_life();
+        let instance_ttl_after = e
+            .as_contract(&guard, || e.storage().instance().get_ttl());
+        assert!(instance_ttl_after > instance_ttl_before);
+        assert_eq!(client.profile(), profile);
+        assert_eq!(client.profile_hash(), profile_hash);
+        let assets_after = vault::Client::new(e, &destination).get_assets();
+        assert_eq!(assets_after.len(), destination_assets_len);
+        assert_eq!(
+            assets_after
+                .iter()
+                .map(|asset| asset.address)
+                .collect::<std::vec::Vec<_>>(),
+            destination_asset_addresses
+        );
+        assert_eq!(
+            assets_after
+                .iter()
+                .map(|asset| asset.strategies.len())
+                .collect::<std::vec::Vec<_>>(),
+            destination_asset_strategies
+        );
+        assert_eq!(fixture_state(&f, &destination, &guard), baseline);
+        e.as_contract(&guard, || {
+            assert_eq!(e.storage().temporary().get(&unrelated), Some(true));
+            assert_eq!(
+                e.storage().temporary().get_ttl(&unrelated),
+                unrelated_ttl
+            );
+        });
+    }
+}
+
+#[test]
+fn migration_receipt_cross_language_host_fixture() {
+    use soroban_sdk::xdr::ToXdr;
+
+    let (f, destination, guard, draft) = setup_direct_conversion_destination();
+    let e = &f.env;
+    let profile = MigrationClient::new(e, &guard).profile();
+    let destination_assets: std::vec::Vec<Address> = profile
+        .destination_assets
+        .iter()
+        .map(|route| route.asset)
+        .collect();
+    let refund_assets = std::vec![
+        f.assets.get(0).unwrap(),
+        f.assets.get(1).unwrap(),
+        f.settlement.clone(),
+    ];
+    assert_eq!(
+        destination_assets,
+        std::vec![f.assets.get(0).unwrap(), f.assets.get(1).unwrap()]
+    );
+    let destination_before: std::vec::Vec<i128> = destination_assets
+        .iter()
+        .map(|asset| token::Client::new(e, asset).balance(&destination))
+        .collect();
+    let owner_before: std::vec::Vec<i128> = refund_assets
+        .iter()
+        .map(|asset| token::Client::new(e, asset).balance(&f.owner))
+        .collect();
+    let guard_before: std::vec::Vec<i128> = refund_assets
+        .iter()
+        .map(|asset| token::Client::new(e, asset).balance(&guard))
+        .collect();
+    let source_shares_before = token::Client::new(e, &f.vault).balance(&f.owner);
+    let destination_shares_before = token::Client::new(e, &destination).balance(&f.owner);
+
+    auth(&f, &guard, &draft);
+    let receipt = MigrationClient::new(e, &guard).execute_migration(&draft);
+
+    let destination_after: std::vec::Vec<i128> = destination_assets
+        .iter()
+        .map(|asset| token::Client::new(e, asset).balance(&destination))
+        .collect();
+    let owner_after: std::vec::Vec<i128> = refund_assets
+        .iter()
+        .map(|asset| token::Client::new(e, asset).balance(&f.owner))
+        .collect();
+    let guard_after: std::vec::Vec<i128> = refund_assets
+        .iter()
+        .map(|asset| token::Client::new(e, asset).balance(&guard))
+        .collect();
+    let source_shares_after = token::Client::new(e, &f.vault).balance(&f.owner);
+    let destination_shares_after = token::Client::new(e, &destination).balance(&f.owner);
+    assert_eq!(destination_before, std::vec![10_000_000_000, 10_000_000_000]);
+    assert_eq!(destination_after, std::vec![10_100_597_194, 10_100_597_194]);
+    assert_eq!(owner_before, std::vec![880_000_000_000, 880_000_000_000, 800_000_000_000]);
+    assert_eq!(owner_after, std::vec![880_300_586_866, 880_000_000_000, 800_492_054_606]);
+    assert_eq!(guard_before, std::vec![0, 0, 0]);
+    assert_eq!(guard_after, std::vec![0, 0, 0]);
+    assert_eq!(source_shares_before, 20_000_000_000);
+    assert_eq!(source_shares_after, 19_000_000_000);
+    assert_eq!(destination_shares_before, 20_000_000_000);
+    assert_eq!(destination_shares_after, 20_201_194_388);
+    assert_eq!(receipt.refunds, vec![e, 300_586_866, 0, 492_054_606]);
+    assert_eq!(receipt.converted, vec![e, 401_184_060, 100_597_194]);
+    assert_eq!(receipt.deposited, vec![e, 100_597_194, 100_597_194]);
+    assert_eq!(receipt.destination_shares, 201_194_388);
+    assert_eq!(receipt.received, 992_054_606);
+    assert_eq!(receipt.withdrawn, vec![e, 500_000_000, 500_000_000]);
+    assert_eq!(receipt.swapped_out, vec![e, 496_027_303, 496_027_303]);
+
+    let hex = |bytes: soroban_sdk::Bytes| -> std::string::String {
+        bytes.iter().map(|b| std::format!("{b:02x}")).collect()
+    };
+    let json_ints = |values: &[i128]| -> std::string::String {
+        values
+            .iter()
+            .map(|value| value.to_string())
+            .collect::<std::vec::Vec<_>>()
+            .join(", ")
+    };
+    let rustc = std::process::Command::new("rustc")
+        .arg("--version")
+        .output()
+        .expect("rustc --version")
+        .stdout;
+    let rustc = std::string::String::from_utf8(rustc).unwrap();
+    let rustc = rustc.split_whitespace().nth(1).expect("rustc version");
+    let soroban_sdk = include_str!("../../../Cargo.lock")
+        .split("[[package]]")
+        .find(|package| package.lines().any(|line| line == "name = \"soroban-sdk\""))
+        .and_then(|package| {
+            package
+                .lines()
+                .find_map(|line| line.strip_prefix("version = "))
+        })
+        .expect("soroban-sdk version in Cargo.lock")
+        .trim_matches('"');
+    let migration_wasm: std::string::String = e
+        .crypto()
+        .sha256(&soroban_sdk::Bytes::from_slice(e, MIGRATION))
+        .to_array()
+        .iter()
+        .map(|b| std::format!("{b:02x}"))
+        .collect();
+    let source_assets = Vec::from_slice(
+        e,
+        &std::vec![f.assets.get(0).unwrap(), f.assets.get(1).unwrap()],
+    );
+    let settlement_assets = Vec::from_slice(e, &std::vec![f.settlement.clone()]);
+    let dest_assets = Vec::from_slice(e, &destination_assets);
+    let refunds = Vec::from_slice(e, &refund_assets);
+    let nonzero: std::vec::Vec<u32> = receipt
+        .refunds
+        .iter()
+        .enumerate()
+        .filter_map(|(index, amount)| (amount > 0).then_some(index as u32))
+        .collect();
+    let converted_values: std::vec::Vec<i128> = receipt.converted.iter().collect();
+    let deposited_values: std::vec::Vec<i128> = receipt.deposited.iter().collect();
+    let refund_values: std::vec::Vec<i128> = receipt.refunds.iter().collect();
+    let swapped_values: std::vec::Vec<i128> = receipt.swapped_out.iter().collect();
+    let withdrawn_values: std::vec::Vec<i128> = receipt.withdrawn.iter().collect();
+    let convert_input_values: std::vec::Vec<i128> = draft.convert_inputs.iter().collect();
+    let output = std::format!(
+        "{{\n  \"kind\": \"host-generated migration receipt fixture with multiple refunds, not a signed ledger transaction\",\n  \"profile_xdr_hex\": \"{}\",\n  \"intent_xdr_hex\": \"{}\",\n  \"receipt_xdr_hex\": \"{}\",\n  \"expected_quantities\": {{\n    \"converted\": [{}],\n    \"deposited\": [{}],\n    \"destination_shares\": {},\n    \"received\": {},\n    \"refunds\": [{}],\n    \"shares_spent\": {},\n    \"swapped_out\": [{}],\n    \"withdrawn\": [{}],\n    \"ledger\": {},\n    \"timestamp\": {}\n  }},\n  \"accounting\": {{\n    \"source_assets_xdr_hex\": \"{}\",\n    \"settlement_asset_xdr_hex\": \"{}\",\n    \"destination_assets_xdr_hex\": \"{}\",\n    \"refund_assets_xdr_hex\": \"{}\",\n    \"convert_inputs\": [{}],\n    \"destination_asset_balances_before\": [{}],\n    \"destination_asset_balances_after\": [{}],\n    \"owner_asset_balances_before\": [{}],\n    \"owner_asset_balances_after\": [{}],\n    \"guard_asset_balances_before\": [{}],\n    \"guard_asset_balances_after\": [{}],\n    \"source_shares_before\": {},\n    \"source_shares_after\": {},\n    \"destination_shares_before\": {},\n    \"destination_shares_after\": {},\n    \"nonzero_refund_indices\": [{}]\n  }},\n  \"provenance\": {{\n    \"schema\": 1,\n    \"generator\": \"fixtures/src/tests/migrations.rs::migration_receipt_cross_language_host_fixture\",\n    \"toolchain\": {{\n      \"rustc\": \"{}\",\n      \"soroban_sdk\": \"{}\"\n    }},\n    \"fixture_scope\": {{\n      \"execution\": \"soroban host with mocked owner authorization\",\n      \"signed_ledger_transaction\": false,\n      \"source_assets\": 2,\n      \"destination_assets\": 2,\n      \"refund_assets\": 3,\n      \"migration_wasm_sha256\": \"{}\"\n    }}\n  }}\n}}\n",
+        hex(profile.clone().to_xdr(e)),
+        hex(draft.clone().to_xdr(e)),
+        hex(receipt.clone().to_xdr(e)),
+        json_ints(&converted_values),
+        json_ints(&deposited_values),
+        receipt.destination_shares,
+        receipt.received,
+        json_ints(&refund_values),
+        receipt.shares_spent,
+        json_ints(&swapped_values),
+        json_ints(&withdrawn_values),
+        receipt.ledger,
+        receipt.timestamp,
+        hex(source_assets.to_xdr(e)),
+        hex(settlement_assets.to_xdr(e)),
+        hex(dest_assets.to_xdr(e)),
+        hex(refunds.to_xdr(e)),
+        json_ints(&convert_input_values),
+        json_ints(&destination_before),
+        json_ints(&destination_after),
+        json_ints(&owner_before),
+        json_ints(&owner_after),
+        json_ints(&guard_before),
+        json_ints(&guard_after),
+        source_shares_before,
+        source_shares_after,
+        destination_shares_before,
+        destination_shares_after,
+        nonzero.iter().map(|index| index.to_string()).collect::<std::vec::Vec<_>>().join(", "),
+        rustc,
+        soroban_sdk,
+        migration_wasm,
+    );
+    let regenerate = std::env::var("MIERKHAT_REGENERATE_HOST_FIXTURE").as_deref() == Ok("1");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let path = if regenerate {
+        root.join("evidence/migration-host-fixture.json")
+    } else {
+        std::fs::create_dir_all(root.join(".tooling")).unwrap();
+        root.join(".tooling/migration-host-fixture.json")
+    };
+    std::fs::write(path, output).unwrap();
+}
+
 #[test]
 fn full_balance_migration_spends_all_source_shares_and_credits_receipt_delta() {
     let (f, destination, guard, mut draft) = setup(true);
