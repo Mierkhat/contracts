@@ -625,6 +625,24 @@ fn exit_credits_exact_receipt_to_previously_empty_settlement_balance() {
 }
 
 #[test]
+fn profile_and_digest_are_stable_across_ledger_and_maintenance() {
+    let f = fixture(FixtureCase::TwoAssetsWithSeparateSettlement);
+    let client = GuardClient::new(&f.env, &f.guard);
+
+    let profile_before = client.profile();
+    let digest_before = client.profile_hash();
+
+    f.env.ledger().with_mut(|ledger| {
+        ledger.sequence_number += 50;
+        ledger.timestamp += 50;
+    });
+    client.extend_life();
+
+    assert_eq!(client.profile(), profile_before);
+    assert_eq!(client.profile_hash(), digest_before);
+}
+
+#[test]
 fn extend_life_refreshes_only_instance_storage() {
     let f = fixture(FixtureCase::TwoAssetsWithSeparateSettlement);
     let client = GuardClient::new(&f.env, &f.guard);
