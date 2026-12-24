@@ -1457,6 +1457,12 @@ fn fresh_intent_after_idle_ledgers_executes_within_new_bounds() {
         MigrationClient::new(e, &guard).profile_hash(),
         profile_hash_before
     );
+    MigrationClient::new(e, &guard).extend_life();
+    assert_eq!(MigrationClient::new(e, &guard).profile(), profile_before);
+    assert_eq!(
+        MigrationClient::new(e, &guard).profile_hash(),
+        profile_hash_before
+    );
 
     let profile = MigrationClient::new(e, &guard).profile();
     let deposit_assets: std::vec::Vec<Address> = profile
