@@ -632,6 +632,13 @@ fn extend_life_refreshes_only_instance_storage() {
     let profile = client.profile();
     let profile_hash = client.profile_hash();
 
+    f.env.ledger().with_mut(|ledger| {
+        ledger.sequence_number = ledger.sequence_number.checked_add(1_000).unwrap();
+        ledger.timestamp = ledger.timestamp.checked_add(5_000).unwrap();
+    });
+    assert_eq!(client.profile(), profile);
+    assert_eq!(client.profile_hash(), profile_hash);
+
     let instance_ttl = f
         .env
         .as_contract(&f.guard, || f.env.storage().instance().get_ttl());
