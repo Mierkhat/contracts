@@ -662,6 +662,7 @@ fn partial_migrations_preserve_remainders_and_refund_every_asset() {
 struct MigrationFixtureState {
     source_shares: i128,
     destination_shares: i128,
+    destination_asset_balances: std::vec::Vec<i128>,
     owner_assets: std::vec::Vec<i128>,
     guard_assets: std::vec::Vec<i128>,
 }
@@ -689,6 +690,11 @@ fn fixture_state(f: &Fixture, destination: &Address, guard: &Address) -> Migrati
     MigrationFixtureState {
         source_shares: token::Client::new(e, &f.vault).balance(&f.owner),
         destination_shares: token::Client::new(e, destination).balance(&f.owner),
+        destination_asset_balances: vault::Client::new(e, destination)
+            .get_assets()
+            .iter()
+            .map(|set| token::Client::new(e, &set.address).balance(destination))
+            .collect(),
         owner_assets: tokens
             .iter()
             .map(|asset| token::Client::new(e, asset).balance(&f.owner))
@@ -788,6 +794,92 @@ fn migration_event_count(f: &Fixture, guard: &Address) -> usize {
             )
         })
         .count()
+}
+
+#[test]
+fn destination_asset_minima_are_enforced_independently() {
+    let expected_deposits = {
+        let (f, _, guard, draft) = setup(true);
+        auth(&f, &guard, &draft);
+        let reference_receipt = MigrationClient::new(&f.env, &guard).execute_migration(&draft);
+        assert_eq!(reference_receipt.deposited.len(), 2);
+        [
+            reference_receipt.deposited.get(0).unwrap(),
+            reference_receipt.deposited.get(1).unwrap(),
+        ]
+    };
+
+    for slot in 0..2 {
+        let minimum = expected_deposits[slot];
+        let (f, destination, guard, mut draft) = setup(true);
+        let destination_assets: std::vec::Vec<Address> = MigrationClient::new(&f.env, &guard)
+            .profile()
+            .destination_assets
+            .iter()
+            .map(|route| route.asset)
+            .collect();
+        draft.min_deposit.set(slot as u32, minimum);
+        let baseline = fixture_state(&f, &destination, &guard);
+        let destination_asset_baseline = baseline.destination_asset_balances.clone();
+
+        auth(&f, &guard, &draft);
+        let committed_receipt = MigrationClient::new(&f.env, &guard).execute_migration(&draft);
+        let committed = fixture_state(&f, &destination, &guard);
+
+        assert_eq!(committed_receipt.deposited.get(slot as u32), Some(minimum));
+        assert_eq!(
+            committed.source_shares,
+            baseline.source_shares - committed_receipt.shares_spent
+        );
+        assert_eq!(
+            committed.destination_shares,
+            baseline.destination_shares + committed_receipt.destination_shares
+        );
+        assert_eq!(
+            committed_receipt.destination_shares,
+            committed.destination_shares - baseline.destination_shares
+        );
+        assert_eq!(
+            committed_receipt.refund_assets,
+            Vec::from_slice(&f.env, &tracked_tokens(&f, &destination))
+        );
+        assert_eq!(committed_receipt.refunds.len(), baseline.owner_assets.len());
+        for (index, asset) in destination_assets.iter().enumerate() {
+            let deposited = committed_receipt.deposited.get(index as u32).unwrap();
+            assert_eq!(
+                committed.destination_asset_balances[index],
+                destination_asset_baseline[index] + deposited
+            );
+        }
+        for index in 0..baseline.owner_assets.len() {
+            let refund = committed_receipt.refunds.get(index as u32).unwrap();
+            assert_eq!(
+                committed.owner_assets[index],
+                baseline.owner_assets[index] + refund
+            );
+            assert_eq!(committed.guard_assets[index], baseline.guard_assets[index]);
+        }
+
+        let (f, destination, guard, mut failing) = setup(true);
+        failing
+            .min_deposit
+            .set(slot as u32, expected_deposits[slot] + 1);
+        let failure_baseline = fixture_state(&f, &destination, &guard);
+        let ledger_before = f.env.to_snapshot().ledger;
+        let events_before = migration_event_count(&f, &guard);
+        auth(&f, &guard, &failing);
+
+        let failure = MigrationClient::new(&f.env, &guard).try_execute_migration(&failing);
+        assert!(
+            failure.is_err(),
+            "one-unit deposit shortfall must be rejected"
+        );
+        let rollback_evidence = fixture_state(&f, &destination, &guard);
+        assert_eq!(failure_baseline, rollback_evidence);
+        assert_eq!(ledger_before, f.env.to_snapshot().ledger);
+        assert!(!intent_reserved(&f, &guard, &failing));
+        assert_eq!(events_before, migration_event_count(&f, &guard));
+    }
 }
 
 #[test]
